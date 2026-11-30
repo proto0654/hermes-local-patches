@@ -118,8 +118,12 @@ fallback and the transcript looks cut off).
 
 ## Desktop behaviour this expects
 
-- `input:follow_mouse = 0` — focus on click only, so pointer movement over a mirrored or
-  docked TUI does not hand it focus and mouse events.
+- `input:follow_mouse = 2` — Windows-style: the window under the pointer gets mouse events
+  (wheel, hover) without taking keyboard focus, and a click moves keyboard focus. `0` (the
+  earlier setting) routed the wheel to the *focused* window only, so reading a docked TUI
+  beside the one you type in cost an extra click. At `2` a hovered mirror does receive
+  pointer events again, but never keyboard focus; `no_follow_mouse` is not an escape hatch
+  here — that rule only applies when `follow_mouse = 1`.
 - `SUPER + ALT + O` toggles the hidden `special:opencode` workspace where foreign OpenCode
   windows are parked.
 - Install the guard: `cp systemd/oc-foot-guard.service ~/.config/systemd/user/ &&
@@ -131,8 +135,8 @@ Exact Hyprland lines these scripts assume (Lua config, Hyprland 0.5x):
 -- hyprland.lua — the dock must not grab focus when it opens; oc-window aligns it itself
 o.window("oc-tui-dock", { no_initial_focus = true })
 
--- input.lua — hover no longer focuses, so a mirrored TUI stays passive until clicked
-hl.config({ input = { follow_mouse = 0 } })
+-- input.lua — hover hands the pointer, not the keyboard, to the window under the cursor
+hl.config({ input = { follow_mouse = 2 } })
 
 -- bindings.lua — peek at the parked foreign windows
 o.bind("SUPER + ALT + O", "OpenCode windows (special workspace)",
