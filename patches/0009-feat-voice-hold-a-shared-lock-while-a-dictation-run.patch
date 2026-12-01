@@ -1,0 +1,184 @@
+From 0abaf29bebab24d11979ab16d6ce7a509ec7099c Mon Sep 17 00:00:00 2001
+From: proto0654 <proto0654@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 00:00:24 +0300
+Subject: [PATCH] feat(voice): hold a shared lock while a dictation runs, for
+ voice-duck
+
+The desktop records in the renderer and the CLI records in the mixin; both
+keep the microphone alive past the point where the text exists (local
+faster-whisper runs about real time) and the CLI keeps its InputStream open
+between takes. A watcher outside Hermes therefore cannot infer a dictation
+from the audio server.
+
+Producers now take a shared flock on $XDG_RUNTIME_DIR/voice-duck.lock:
+the desktop STT lease (acquired at mic open, before the warm-up await,
+released by the renderer's finish() after the transcript is inserted) and
+the CLI push-to-talk pair (start -> finally of stop_and_transcribe, plus
+the cancel path). The kernel drops the lock on process death, so a crashed
+gateway cannot strand a pause. Nothing reads the lock inside Hermes; a
+refused lock is swallowed.
+---
+ hermes_cli/cli_voice_mixin.py   | 17 +++++++
+ hermes_cli/web_routers/audio.py |  8 ++++
+ tools/voice_duck_hold.py        | 81 +++++++++++++++++++++++++++++++++
+ 3 files changed, 106 insertions(+)
+ create mode 100644 tools/voice_duck_hold.py
+
+diff --git a/hermes_cli/cli_voice_mixin.py b/hermes_cli/cli_voice_mixin.py
+index 92c2e4af58..5227737400 100644
+--- a/hermes_cli/cli_voice_mixin.py
++++ b/hermes_cli/cli_voice_mixin.py
+@@ -125,6 +125,7 @@ class CLIVoiceMixin:
+             with self._voice_lock:
+                 self._voice_recording = False
+             raise
++        self._voice_duck_hold()
+         _label = self._voice_record_key_label()
+         if getattr(self._voice_recorder, "supports_silence_autostop", True):
+             _recording_hint = t("cli.voice.hint_continuous", shortcut=_label)
+@@ -188,6 +189,19 @@ class CLIVoiceMixin:
+         self._voice_live_text = text
+         self._voice_invalidate()
+ 
++    def _voice_duck_hold(self) -> None:
++        """Hold the voice-duck lock so external media pauses during this take."""
++        if getattr(self, "_voice_duck_handle", None) is None:
++            from tools import voice_duck_hold
++            self._voice_duck_handle = voice_duck_hold.acquire()
++
++    def _voice_duck_release(self) -> None:
++        """Drop the voice-duck lock — after the transcript exists, never before."""
++        handle, self._voice_duck_handle = getattr(self, "_voice_duck_handle", None), None
++        if handle is not None:
++            from tools import voice_duck_hold
++            voice_duck_hold.release(handle)
++
+     def _voice_stop_and_transcribe(self):
+         """Stop recording, transcribe via STT, and queue the transcript as input."""
+         from cli import _DIM, _RST, _VoiceInputMessage, _cprint
+@@ -240,6 +254,8 @@ class CLIVoiceMixin:
+             _cprint(f"\n{_DIM}{t('cli.voice.processing_error', error=e)}{_RST}")
+             transcription_failed = wav_path is not None
+         finally:
++            # The transcript exists by now (or the take failed): stop holding media.
++            self._voice_duck_release()
+             with self._voice_lock:
+                 self._voice_processing = False
+             self._voice_live_text = ""
+@@ -568,6 +584,7 @@ class CLIVoiceMixin:
+             self._voice_continuous = False
+ 
+         # Release the TTS lease so a resident local model (piper/kittentts) can be freed.
++        self._voice_duck_release()  # a cancelled take must not keep media paused
+         self._tts_lease_async(False)
+         # Shut down the persistent audio stream in background
+         if recorder is not None:
+diff --git a/hermes_cli/web_routers/audio.py b/hermes_cli/web_routers/audio.py
+index b0bf0a9830..dbf834c746 100644
+--- a/hermes_cli/web_routers/audio.py
++++ b/hermes_cli/web_routers/audio.py
+@@ -505,6 +505,14 @@ async def stt_lease(payload: STTLeaseRequest, profile: Optional[str] = None):
+     if not lease:
+         raise HTTPException(status_code=400, detail="lease is required")
+ 
++    # voice-duck: hold the media-pause lock for the duration of this dictation.
++    # The renderer sends active=True right after the mic opens — before the
++    # warm-up await below — and active=False in finish(), after the transcript
++    # has been inserted, so the hold brackets exactly the dictation and nothing
++    # else. Best-effort: a refused lock must never break dictation.
++    from tools import voice_duck_hold
++    voice_duck_hold.set_lease((profile or "", lease), bool(payload.active))
++
+     def _apply():
+         from tools.stt_lease import warm_stt_provider
+         if not payload.active:
+diff --git a/tools/voice_duck_hold.py b/tools/voice_duck_hold.py
+new file mode 100644
+index 0000000000..6e16cd59b3
+--- /dev/null
++++ b/tools/voice_duck_hold.py
+@@ -0,0 +1,81 @@
++"""Cross-process "a dictation is running" flag, shared with ``~/.local/bin/voice-duck``.
++
++The **file path is the ABI**: the voice-duck watcher opens
++``$XDG_RUNTIME_DIR/voice-duck.lock`` and probes it with ``LOCK_EX | LOCK_NB``
++every 120 ms; a producer holds ``LOCK_SH`` for the duration of one dictation.
++Neither side imports the other, and the file is never unlinked (its inode has to
++stay stable for the login session).
++
++Two properties matter and both come from the kernel: a shared lock can be taken
++by any number of producers at once, and the lock disappears when the holding
++process dies — a killed gateway or CLI cannot strand a media pause. The watcher
++keeps one extra backstop of its own (``VOICE_DUCK_MAX_HOLD``).
++
++Producers:
++
++* the desktop STT lease (``POST /api/audio/stt-lease``) — held from mic open,
++  which is before the warm-up await, until the renderer releases it after the
++  transcript has been inserted (``set_lease``);
++* the CLI push-to-talk pair — held from a successful recorder start until the
++  transcription returns (``acquire`` / ``release``).
++"""
++
++from __future__ import annotations
++
++import fcntl
++import os
++import threading
++from pathlib import Path
++from typing import Any, Optional
++
++
++def lock_path() -> Path:
++    root = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
++    return Path(root) / "voice-duck.lock"
++
++
++def acquire() -> Optional[Any]:
++    """Take the shared lock. Returns the handle to pass to ``release``, or None."""
++    try:
++        handle = lock_path().open("a+b")
++    except OSError:
++        return None
++    try:
++        fcntl.flock(handle, fcntl.LOCK_SH)
++    except OSError:
++        handle.close()
++        return None
++    return handle
++
++
++def release(handle: Optional[Any]) -> None:
++    if handle is None:
++        return
++    try:
++        handle.close()
++    except OSError:
++        pass
++
++
++_leases: dict[Any, Any] = {}
++_leases_lock = threading.Lock()
++
++
++def set_lease(key: Any, active: bool) -> bool:
++    """Hold or drop the lock for one desktop voice-input lease.
++
++    Keyed by ``(profile, lease)``: acquiring twice for the same lease is a no-op,
++    releasing an unknown lease is harmless. Never raises — a refused lock must
++    not break dictation.
++    """
++    with _leases_lock:
++        if active:
++            if key in _leases:
++                return True
++            handle = acquire()
++            if handle is None:
++                return False
++            _leases[key] = handle
++            return True
++        release(_leases.pop(key, None))
++        return False
+-- 
+2.56.0
+
