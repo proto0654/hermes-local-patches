@@ -1,0 +1,14 @@
+[Unit]
+Description=voice-duck — keep Chrome video paused while a dictation is running
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/voice-duck watch
+Restart=always
+RestartSec=2
+Environment=VOICE_DUCK_MAX_HOLD=600
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,82 @@
+From 5cc5e31e693fc76e90c71c2456636279a8c75a84 Mon Sep 17 00:00:00 2001
+From: proto0654 <proto0654@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 00:19:28 +0300
+Subject: [PATCH] =?UTF-8?q?feat(voice):=20voice.media=5Fpause=20=E2=80=94?=
+ =?UTF-8?q?=20one=20settings=20toggle=20for=20pausing=20video?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The media-pause behaviour lives in an external user service (voice-duck), so
+the only thing Hermes owns is the switch. A boolean in the small voice
+category renders as a row in Settings with no frontend work, labelled in
+both locales; the daemon reads ~/.hermes/config.yaml itself, so flipping it
+takes effect on the next tick — no service restart, no command line.
+---
+ apps/desktop/src/app/settings/constants.ts | 1 +
+ apps/desktop/src/i18n/ru.ts                | 3 ++-
+ hermes_cli/config_defaults_voice.py        | 4 ++++
+ hermes_cli/web_server_config.py            | 9 +++++++++
+ 4 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git i/apps/desktop/src/app/settings/constants.ts w/apps/desktop/src/app/settings/constants.ts
+index de53023..d3f6368 100644
+--- i/apps/desktop/src/app/settings/constants.ts
++++ w/apps/desktop/src/app/settings/constants.ts
+@@ -484,6 +484,7 @@ export const FIELD_LABELS: Record<string, string> = defineFieldCopy({
+   voice: {
+     maxRecordingSeconds: 'Max Recording Length',
+     autoTts: 'Read Responses Aloud',
++    mediaPause: 'Pause Video During Dictation',
+     voiceChatMode: 'Voice Chat Mode',
+     gptLive: {
+       voice: 'GPT-Live Voice',
+diff --git i/apps/desktop/src/i18n/ru.ts w/apps/desktop/src/i18n/ru.ts
+index 274bc45..4aa0417 100644
+--- i/apps/desktop/src/i18n/ru.ts
++++ w/apps/desktop/src/i18n/ru.ts
+@@ -698,7 +698,8 @@ export const ruOverrides = {
+       },
+       voice: {
+         maxRecordingSeconds: 'Макс. длительность записи',
+-        autoTts: 'Зачитывать ответы вслух'
++        autoTts: 'Зачитывать ответы вслух',
++        mediaPause: 'Пауза видео во время диктовки'
+       },
+       stt: {
+         enabled: 'Распознавание речи',
+diff --git i/hermes_cli/config_defaults_voice.py w/hermes_cli/config_defaults_voice.py
+index fc100f5..3597c8c 100644
+--- i/hermes_cli/config_defaults_voice.py
++++ w/hermes_cli/config_defaults_voice.py
+@@ -16,6 +16,10 @@ VOICE_DEFAULTS = {
+     },
+     "record_key": "ctrl+b",
+     "submit_mode": "direct",  # TUI: direct submits immediately; draft = editable transcript
++    # Pause whatever Chrome is playing (YouTube/VK) while a dictation runs, and resume it once the
++    # text has been inserted. Consumed by the external `voice-duck` user service
++    # (~/Work/voice-duck) — this key is the switch, no command line needed.
++    "media_pause": True,
+     "max_recording_seconds": 120,
+     "auto_tts": False,
+     "auto_tts_mode": "all",  # all (legacy) | voice_only (audio only after voice input)
+diff --git i/hermes_cli/web_server_config.py w/hermes_cli/web_server_config.py
+index 84c8386..3604320 100644
+--- i/hermes_cli/web_server_config.py
++++ w/hermes_cli/web_server_config.py
+@@ -89,6 +89,15 @@ _SCHEMA_OVERRIDES: dict[str, dict[str, Any]] = {
+         ),
+         "category": "delegation",
+     },
++    "voice.media_pause": {
++        "type": "boolean",
++        "description": (
++            "Pause the Chrome video (YouTube/VK) while a dictation runs — desktop, CLI or "
++            "superwhisper — and resume it once the text has been inserted. Needs the voice-duck "
++            "user service; off leaves playback alone."
++        ),
++        "category": "voice",
++    },
+     "terminal.backend": _select(
+         "Terminal execution backend",
+         "local", "docker", "ssh", "modal", "daytona", "vercel_sandbox",
