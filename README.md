@@ -22,7 +22,7 @@ On a newer base some hunks may need a rebase.
 | `0006-fix-kanban-stamp-evidence-on-human-done.patch` | `fix(kanban)`: closing a card by hand from the board was impossible — `complete_task()` accepted only running/ready/blocked/review (so a `todo`/`triage` drop failed with "status transition to 'done' not valid"), and the drawer has no field for a result (so the drop failed with "has no result or summary evidence"). Backlog states are closable now, and the dashboard's explicit operator action stamps `Закрыто вручную из борды — <time>, закрыл <profile>`. Worker completions still need real evidence. Backend-only, no desktop rebuild. |
 | `0007-feat-desktop-copy-prompt-from-a-kanban-card.patch` | `feat(desktop)`: a copy affordance on every board card (hover, next to the short id) puts a paste-ready prompt on the clipboard — `<заголовок карточки> — выполняем карточку t_… из канбана «…»` (title first, so the new session gets a readable name) — so work can be handed to the agent without retyping ids. Board name and project come from the cached `/boards` query. Needs a desktop rebuild (`npm run pack`). |
 | `0009-feat-voice-hold-a-shared-lock-while-a-dictation-run.patch` | `feat(voice)`: producers take a shared `flock` on `$XDG_RUNTIME_DIR/voice-duck.lock` for the duration of a dictation — the desktop STT lease (acquired at mic open, before the warm-up await, released by the renderer's `finish()` after the transcript is inserted) and the CLI push-to-talk pair — so an external watcher (`voice-duck`, a systemd user unit) can pause the Chrome video and resume it exactly when the text lands. The kernel drops the lock on process death, so a crashed gateway cannot strand a pause. Backend-only, no desktop rebuild; needs `systemctl --user restart hermes-gateway`. |
-| `0010-feat-voice-voice-media_pause-one-settings-toggle.patch` | `feat(voice)`: `voice.media_pause` (boolean, default on) in the small *voice* settings tab — «Пауза видео во время диктовки» — is the switch for the whole voice-duck behaviour. The daemon reads `~/.hermes/config.yaml` itself, so flipping it lands on the next tick: no service restart, no `systemctl`. Needs a desktop rebuild (`npm run pack`, the label lives in the renderer bundle). |
+| `0010-feat-voice-voice-media_pause-one-settings-toggle.patch` | `feat(voice)`: `voice.media_pause` (boolean, default on) in the small *voice* settings tab — «Пауза видео во время диктовки» — is the switch for the whole voice-duck behaviour. The daemon ([omarchy-tweaks/voice-duck](https://github.com/proto0654/omarchy-tweaks/tree/main/voice-duck)) reads `~/.hermes/config.yaml` itself, so flipping it lands on the next tick: no service restart, no `systemctl`. Needs a desktop rebuild (`npm run pack`, the label lives in the renderer bundle). |
 
 Apply:
 
@@ -49,19 +49,16 @@ operator into the result line and calls `hermes kanban complete`. The alias `kd`
 `~/.bashrc`. Needed because a completion without evidence is refused, and the board drawer
 has no field for one (see patch `0006`).
 
-### `bin/voice-duck` — pause the video while a dictation runs
+### `bin/voice-duck` — переехал
 
-Patches `0009` + `0010` make Hermes take a shared lock while it records (`0009`) and expose
-`voice.media_pause` as a Settings toggle (`0010`), but the behaviour itself lives here:
+Утилита паузы видео на время диктовки живёт в **[omarchy-tweaks/voice-duck](https://github.com/proto0654/omarchy-tweaks/tree/main/voice-duck)**:
+она ставится юнитом systemd, а не копией в `~/.local/bin`. Патчи `0009` + `0010` здесь — только
+сторона Hermes (общий flock на время записи и переключатель `voice.media_pause`).
 
 ```bash
-./bin/voice-duck/install.sh      # ~/.local/bin/voice-duck + a systemd user unit
+git clone https://github.com/proto0654/omarchy-tweaks ~/projects/omarchy-tweaks
+bash ~/projects/omarchy-tweaks/install.sh --with-voice-duck
 ```
-
-The watcher pauses Chrome's MPRIS session (`YouTube`, `VK`) while the lock is held or superwhisper
-reports a dictating phase, and resumes exactly the track it paused once the text lands. Read the
-sub-README for the `flock` contract, the phase whitelist and the reasons a PipeWire-capture detector
-must not be used instead.
 
 ### `bin/` — OpenCode helpers for the Hermes desktop workflow
 
